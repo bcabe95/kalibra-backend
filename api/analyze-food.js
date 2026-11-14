@@ -188,7 +188,7 @@ module.exports = async function handler(req, res) {
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: "claude-sonnet-5",
+        model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5",
         max_tokens: 300,
         messages: [
           {
@@ -208,7 +208,8 @@ module.exports = async function handler(req, res) {
       // llega un codigo generico, no el cuerpo crudo del error.
       const errBody = await anthropicRes.text().catch(function () { return ""; });
       console.error("analyze-food: upstream error", anthropicRes.status, errBody.slice(0, 500));
-      res.status(502).json({ error: "upstream_error" });
+      // Solo el código HTTP (sin cuerpo) para poder diagnosticar desde la app.
+      res.status(502).json({ error: "upstream_error", upstreamStatus: anthropicRes.status });
       return;
     }
 
