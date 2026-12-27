@@ -39,6 +39,7 @@ const RATE_WINDOW_MS = 60 * 60 * 1000;
 const RATE_MAX_PER_IP = Number(process.env.RATE_LIMIT_PER_HOUR) || 60;
 const RATE_MAX_GLOBAL = Number(process.env.RATE_LIMIT_GLOBAL_PER_HOUR) || 1000;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // el cliente ya manda ~100-300 KB (1024 px)
+const MAX_OUTPUT_TOKENS = 3000; // tope, no gasto: el JSON de respuesta usa menos de 200
 const MAX_TEXT_CHARS = 160; // mismo tope que MAX_AI_TEXT en la app
 const ipHits = new Map(); // ip -> { count, resetAt }
 let globalHits = { count: 0, resetAt: 0 };
@@ -216,29 +217,36 @@ module.exports = async function handler(req, res) {
     'Si la imagen no muestra comida reconocible, responde exactamente {"error":"no_food"}.';
 
   try {
-    const anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5",
-        max_tokens: 300,
-        messages: [
-          {
-            role: "user",
-            content: isText
-              ? [{ type: "text", text: textPrompt }]
-              : [
-                  { type: "image", source: { type: "base64", media_type: safeMediaType, data: image } },
-                  { type: "text", text: photoPrompt },
-                ],
-          },
-        ],
-      }),
-    });
+    const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+    const content = isText
+      ? [{ type: "text", text: textPrompt }]
+      : [
+          { type: "image", source: { type: "base64", media_type: safeMediaType, data: image } },
+          { type: "text", text: photoPrompt },
+        ];
+    const callClaude = function (extra) {
+      return fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(Object.assign({ model: model, max_tokens: MAX_OUTPUT_TOKENS, messages: [{ role: "user", content: content }] }, extra)),
+      });
+    };
+
+    // Sonnet 5.5 razona antes de responder si no se le dice lo contrario, y ese
+    // razonamiento cuenta dentro de max_tokens: con platos dificiles se comia
+    // todo el cupo y la respuesta llegaba vacia. "between_tools" lo apaga (mas
+    // rapido y barato). Si el modelo no acepta esa opcion (400), se reintenta
+    // sin ella: MAX_OUTPUT_TOKENS deja espacio para razonar y responder.
+    const noThinking = model.startsWith("claude-sonnet-5-5");
+    let anthropicRes = await callClaude(noThinking ? { thinking: { type: "between_tools" } } : {});
+    if (anthropicRes.status === 400 && noThinking) {
+      console.error("analyze-food: thinking option rejected, retrying without it");
+      anthropicRes = await callClaude({});
+    }
 
     if (!anthropicRes.ok) {
       // El detalle completo (que puede traer info interna de la cuenta de
@@ -252,7 +260,9 @@ module.exports = async function handler(req, res) {
     }
 
     const data = await anthropicRes.json();
-    const text = (data.content && data.content[0] && data.content[0].text) || "";
+    // El texto no siempre es el primer bloque (puede venir uno de razonamiento antes).
+    const textBlock = (data.content || []).find(function (block) { return block.type === "text" && block.text; });
+    const text = textBlock ? textBlock.text : "";
 
     let parsed;
     try {
@@ -261,7 +271,7 @@ module.exports = async function handler(req, res) {
       const match = text.match(/\{[\s\S]*\}/);
       parsed = JSON.parse(match ? match[0] : text);
     } catch (e) {
-      console.error("analyze-food: invalid AI response", text.slice(0, 500));
+      console.error("analyze-food: invalid AI response", data.stop_reason, text.slice(0, 500));
       res.status(502).json({ error: "invalid_ai_response" });
       return;
     }
